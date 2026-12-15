@@ -30,6 +30,8 @@
 //   - 1.7.2 : routes longues (compatibles WhateverGreen, panique fb15) ; -glkfbpreemptcmd = préemption au niveau commande
 //   - 1.7.1 : fréquences GLK en 50/3 MHz ; préemption désactivée (Development/EnablePreemption=0, -glkfbpreempt pour la garder)
 //   - 1.7 : -glkfbcycle : défilement en direct des variantes du plan 1A (tiling / ordre RGB), voir cycleTick
+//   - 001 : PSR (auto-refresh) du transcodeur EDP, table de gama du pipe A, échantillon de 64 pixels de la
+//     surface affichée ; despejo à la demande par la sysctl debug.glkfb.dump (écriture : root seulement)
 // Boot-args : -glkfbnodiag (aucun diag), -glkfbnoshot (pas de capture), -glkfblinear, -glkfbdbuf (expériences).
 
 #include <Headers/kern_api.hpp>
@@ -43,6 +45,8 @@
 #include <libkern/c++/OSDictionary.h>
 #include <kern/thread_call.h>
 #include <sys/proc.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include "glkdiag.hpp"
 #include "bmi2hook.hpp"
@@ -289,11 +293,18 @@ void stateStr(char *out, size_t n) {
 }
 
 char bootStamp[16] {"0"};   // 1.6 : secondes epoch au démarrage du diag, dans chaque nom de fichier (pas d'écrasement entre boots)
+
+// 001 : un seul endroit écrit un fichier : le nom est construit par l'appelant (étapes automatiques ou
+// despejo manuel « m<N> »).
+void writeFilePath(const char *path, void *data, size_t size) {
+    int err = FileIO::writeBufferToFile(path, data, size);
+    SYSLOG("glkdiag", "%s : %lu octets, err %d", path, size, err);
+}
+
 void writeFile(const char *kind, unsigned t, void *data, size_t size) {
     char path[112];
     snprintf(path, sizeof(path), "/var/log/glkfb-%s-%03u-%s", bootStamp, t, kind);
-    int err = FileIO::writeBufferToFile(path, data, size);
-    SYSLOG("glkdiag", "%s : %lu octets, err %d", path, size, err);
+    writeFilePath(path, data, size);
 }
 
 void doPci(Text &o) {
@@ -327,20 +338,56 @@ void doLight(Text &o, unsigned t) {
     haveLast = true;
 }
 
+// 001 : géométrie du plan primaire 1A (pitch, tiling, lignes). Calculée une seule fois : doFull, doShot,
+// doPhysShot et l'échantillon de pixels s'en servent (le calcul était répété dans les trois premiers).
+struct PlaneGeom {
+    uint32_t ctl {0};        // PLANE_CTL_1_A
+    uint32_t strideReg {0};  // PLANE_STRIDE_1_A
+    uint32_t sizeReg {0};    // PLANE_SIZE_1_A
+    uint32_t surf {0};       // PLANE_SURF_1_A (adresse GFX de la surface)
+    uint32_t offset {0};     // PLANE_OFFSET_1_A
+    unsigned tiling {0};     // (ctl >> 10) & 7 : 0 linéaire, 1 X-tiled, 4 Y-tiled, 5 Yf-tiled
+    unsigned unit {0};       // unité du stride en octets (64 / 512 / 128)
+    unsigned strideUnits {0};
+    unsigned width {0}, height {0};
+    size_t pitch {0};        // octets par ligne
+    size_t rows {0};         // lignes occupées (arrondies à 32 pour les surfaces tuilées)
+    size_t bytes {0};        // taille de la surface balayée
+    bool enabled {false};
+};
+
+PlaneGeom planeGeom() {
+    PlaneGeom g;
+    g.ctl = rd(0x70180);
+    g.strideReg = rd(0x70188);
+    g.sizeReg = rd(0x70190);
+    g.surf = rd(0x7019C);
+    g.offset = rd(0x701A4);
+    g.tiling = (g.ctl >> 10) & 7;
+    g.unit = g.tiling == 0 ? 64 : (g.tiling == 1 ? 512 : 128);
+    g.strideUnits = g.strideReg & 0x3FF;
+    g.pitch = g.strideUnits * g.unit;
+    g.width = (g.sizeReg & 0x1FFF) + 1;
+    g.height = ((g.sizeReg >> 16) & 0x1FFF) + 1;
+    // Une surface Y-tilée s'étend sur des bandes de 32 lignes, X-tilée de 8 : on arrondit.
+    g.rows = g.tiling == 0 ? g.height : ((g.height + 31) / 32) * 32;
+    g.bytes = g.pitch * g.rows;
+    g.enabled = (g.ctl >> 31) & 1;
+    return g;
+}
+
 void doFull(Text &o) {
     o.add("== REGISTRES\n");
     for (auto &r : fullRegs) o.add("%-30s %06x = %08x\n", r.name, r.off, rd(r.off));
     // Décodage du plan primaire
-    uint32_t ctl = rd(0x70180), stride = rd(0x70188), size = rd(0x70190), surf = rd(0x7019C), off = rd(0x701A4);
+    PlaneGeom g = planeGeom();
     static const char *fmts[16] {"RGB565?", "?", "?", "?", "XRGB8888", "?", "XRGB2101010", "?", "YUV422", "?", "XRGB16161616F", "?", "NV12", "?", "?", "?"};
     static const char *tiles[8] {"linear", "X-tiled", "?", "?", "Y-tiled", "Yf-tiled", "?", "?"};
-    unsigned tiling = (ctl >> 10) & 7;
-    unsigned unit = tiling == 0 ? 64 : (tiling == 1 ? 512 : 128);
-    unsigned w = (size & 0x1FFF) + 1, h = ((size >> 16) & 0x1FFF) + 1;
     o.add("-- PLAN 1A : enable=%u format=%u(%s) tiling=%u(%s) rot=%u alpha=%u order_rgbx=%u\n",
-          ctl >> 31, (ctl >> 24) & 0xF, fmts[(ctl >> 24) & 0xF], tiling, tiles[tiling], ctl & 3, (ctl >> 4) & 3, (ctl >> 20) & 1);
+          g.ctl >> 31, (g.ctl >> 24) & 0xF, fmts[(g.ctl >> 24) & 0xF], g.tiling, tiles[g.tiling], g.ctl & 3, (g.ctl >> 4) & 3, (g.ctl >> 20) & 1);
     o.add("-- taille %ux%u, stride %u unites = %u octets (%u px a 4 o), surf %08x, offset x=%u y=%u\n",
-          w, h, stride & 0x3FF, (stride & 0x3FF) * unit, (stride & 0x3FF) * unit / 4, surf, off & 0x1FFF, (off >> 16) & 0x1FFF);
+          g.width, g.height, g.strideUnits, static_cast<unsigned>(g.pitch), static_cast<unsigned>(g.pitch / 4), g.surf,
+          g.offset & 0x1FFF, (g.offset >> 16) & 0x1FFF);
     uint32_t ht = rd(0x6F000), vt = rd(0x6F00C), hta = rd(0x60000), vta = rd(0x6000C), src = rd(0x6001C);
     o.add("-- PIPESRC_A %ux%u ; EDP htotal %u hactive %u vtotal %u vactive %u ; A htotal %u hactive %u vtotal %u vactive %u\n",
           ((src >> 16) & 0x1FFF) + 1, (src & 0xFFF) + 1,
@@ -352,6 +399,108 @@ void doFull(Text &o) {
     uint32_t pp = rd(0xC7200), blc = rd(0xC8250), fr = rd(0xC8254), du = rd(0xC8258);
     o.add("-- panneau PP_STATUS %08x (on %u) ; BLC ctl %08x (enable %u) freq %u duty %u (%u%%)\n",
           pp, pp >> 31, blc, blc >> 31, fr, du, fr ? (unsigned)((uint64_t)du * 100 / fr) : 0);
+}
+
+// 001 : état du PSR. i915 (intel/psr.c) : EDP_PSR_STATUS[31:29] = 1 SRDONACK, 2 SRDOFFACK, 3 AUXACK,
+// 4 SRDENT, 5 BUFON, 6 BUFOFF, 7 IDLE ; l'état 0 est refusé par l'i915 (« unknown »), la fiche le nomme
+// « SRDENT_ON ». On garde les noms de l'i915 et on affiche la valeur brute à côté.
+const char *psrStateName(unsigned v) {
+    switch (v) {
+    case 1: return "SRDONACK";
+    case 2: return "SRDOFFACK";
+    case 3: return "AUXACK";
+    case 4: return "SRDENT";
+    case 5: return "BUFON";
+    case 6: return "BUFOFF";
+    case 7: return "IDLE";
+    default: return "INCONNU";
+    }
+}
+
+// 001 : PSR (Panel Self Refresh) du transcodeur EDP. Les registres sont ceux de l'i915 (base BDW_EDP_PSR =
+// 0x6F800). Lecture seule : ce plugin n'active ni ne désactive le PSR, et ne fait aucune transaction AUX/DPCD.
+void doPsr(Text &o) {
+    static const struct { const char *name; uint32_t off; } psrRegs[] {
+        {"EDP_PSR_CTL", 0x6F800}, {"EDP_PSR_AUX_CTL", 0x6F810}, {"EDP_PSR_STATUS", 0x6F840},
+        {"EDP_PSR_PERF_CNT", 0x6F844}, {"EDP_PSR_DEBUG", 0x6F860}, {"PSR2_CTL", 0x6F900},
+        {"PSR2_STATUS", 0x6F940}, {"EDP_PSR_IMR", 0x64834}, {"EDP_PSR_IIR", 0x64838},
+    };
+    o.add("== PSR (transcodeur EDP)\n");
+    for (auto &r : psrRegs) o.add("%-16s %06x = %08x\n", r.name, r.off, rd(r.off));
+    uint32_t ctl = rd(0x6F800), aux = rd(0x6F810), st = rd(0x6F840), perf = rd(0x6F844), p2 = rd(0x6F900);
+    unsigned state = (st >> 29) & 7;
+    o.add("-- PSR_CTL : actif=%u (bit 31), demande d'arrêt=%u (bit 30)\n", ctl >> 31, (ctl >> 30) & 1);
+    o.add("-- PSR_AUX_CTL : AUX actif=%u (bit 26)\n", (aux >> 26) & 1);
+    o.add("-- PSR_STATUS : état=%u (%s) [bits 31:29]\n", state, psrStateName(state));
+    o.add("-- PSR_PERF_CNT : entrées SRD terminées=%u [bits 7:0]\n", perf & 0xFF);
+    o.add("-- PSR2_CTL : actif=%u (bit 31) ; PSR2_STATUS %08x\n", p2 >> 31, rd(0x6F940));
+    if ((ctl >> 31) && state == 7)
+        o.add("-- PSR actif et au repos : le panneau est en auto-refresh (un cadre noir peut venir de là)\n");
+}
+
+// 001 : table de gama du pipe A. GAMMA_MODE_A donne le mode (0 = 8 bits hérité, 1 = 10 bits de précision,
+// 2 = split, 3 = 12 bits interpolé). La table héritée (256 entrées) est lue directement en 0x4A000 ; la table
+// de précision est lue par le couple PREC_PAL_INDEX_A / PREC_PAL_DATA_A avec auto-incrément (bit 15 de
+// l'index). Seule écriture : PREC_PAL_INDEX_A, dont la valeur est sauvegardée puis restaurée (contrôlé ici).
+void doGamma(Text &o) {
+    uint32_t modeReg = rd(0x4A480);
+    unsigned mode = modeReg & 0xF;
+    const char *modeName = mode == 0 ? "8 bits hérité" : mode == 1 ? "10 bits précision" :
+                           mode == 2 ? "split" : mode == 3 ? "12 bits interpolé" : "inconnu";
+    o.add("== GAMA (pipe A)\n");
+    o.add("GAMMA_MODE_A        4a480 = %08x (mode %u : %s)\n", modeReg, mode, modeName);
+    o.add("PLANE_COLOR_CTL_1_A 701cc = %08x (bits de gama/CSC du plan)\n", rd(0x701CC));
+    o.add("CSC_MODE_A          49028 = %08x (mode CSC)\n", rd(0x49028));
+    o.add("PIPE_BOTTOM_COLOR_A 70034 = %08x (couleur du bas du pipe)\n", rd(0x70034));
+
+    // Table héritée : 256 entrées lues directement (aucune écriture).
+    uint32_t lo = 0xFFFFFFFF, hi = 0, e0 = 0, eq1 = 0, eq2 = 0, eq3 = 0, elast = 0;
+    unsigned zeros = 0;
+    for (unsigned i = 0; i < 256; i++) {
+        uint32_t v = rd(0x4A000 + i * 4);
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+        if (!v) zeros++;
+        if (i == 0) e0 = v;
+        else if (i == 64) eq1 = v;
+        else if (i == 128) eq2 = v;
+        else if (i == 192) eq3 = v;
+        else if (i == 255) elast = v;
+    }
+    o.add("-- table héritée (256 entrées à 4a000) : min %08x, max %08x, entrées nulles %u/256\n", lo, hi, zeros);
+    o.add("-- entrées : 0=%08x 1/4=%08x 1/2=%08x 3/4=%08x dernière=%08x\n", e0, eq1, eq2, eq3, elast);
+    if (lo == 0 && hi == 0) o.add("GAMA PRETA (table héritée : toutes les entrées valent 0)\n");
+
+    if (!regs) {
+        o.add("-- table de précision : BAR0 non mappé, lecture impossible\n");
+        return;
+    }
+    // Table de précision : auto-incrément (bit 15 de l'index). L'index est restauré après la lecture.
+    const unsigned precEntries = 1024;   // 10 bits par composante : 1024 entrées
+    uint32_t saved = rd(0x4A400);
+    regs[0x4A400 / 4] = 0x8000;          // index 0 + auto-incrément
+    uint32_t plo = 0xFFFFFFFF, phi = 0, p0 = 0, p1 = 0, p2 = 0, p3 = 0, plast = 0;
+    unsigned pzeros = 0;
+    for (unsigned i = 0; i < precEntries; i++) {
+        uint32_t v = rd(0x4A404);
+        if (v < plo) plo = v;
+        if (v > phi) phi = v;
+        if (!v) pzeros++;
+        if (i == 0) p0 = v;
+        else if (i == precEntries / 4) p1 = v;
+        else if (i == precEntries / 2) p2 = v;
+        else if (i == 3 * precEntries / 4) p3 = v;
+        else if (i == precEntries - 1) plast = v;
+    }
+    uint32_t after = rd(0x4A400);        // l'index a dû auto-incrémenter
+    regs[0x4A400 / 4] = saved;           // restauration
+    uint32_t restored = rd(0x4A400);
+    o.add("-- table de précision (%u entrées via PREC_PAL) : min %08x, max %08x, entrées nulles %u/%u\n",
+          precEntries, plo, phi, pzeros, precEntries);
+    o.add("-- entrées : 0=%08x 1/4=%08x 1/2=%08x 3/4=%08x dernière=%08x\n", p0, p1, p2, p3, plast);
+    if (plo == 0 && phi == 0) o.add("GAMA PRETA (table de précision : toutes les entrées valent 0)\n");
+    o.add("-- PREC_PAL_INDEX_A : avant %08x, après lecture %08x, restauré %08x (%s)\n", saved, after, restored,
+          saved == restored ? "identique" : "DIFFÉRENT");
 }
 
 void doFences(Text &o) {
@@ -399,6 +548,225 @@ void doGtt(Text &o) {
     }
 }
 
+// 001 : échantillon de 64 pixels (grille 8x8) de la surface affichée. Chaque pixel est traduit par la PTE de
+// la GGTT (pte()) ; seule la page de 4 Ko qui le contient est mappée (kIOMapInhibitCache). Lecture seule :
+// ni le plan, ni la mémoire, ni les registres ne sont modifiés.
+void doSample(Text &o) {
+    PlaneGeom g = planeGeom();
+    o.add("== AMOSTRA (64 pixels de la surface affichée)\n");
+    o.add("-- plan 1A : surf %08x, pitch %u octets, tiling %u, taille %ux%u, format %u\n",
+          g.surf, static_cast<unsigned>(g.pitch), g.tiling, g.width, g.height, (g.ctl >> 24) & 0xF);
+    if (!g.enabled) {
+        o.add("-- plan désactivé (PLANE_CTL_1_A bit 31 = 0) : aucune lecture mémoire\n");
+        return;
+    }
+    unsigned format = (g.ctl >> 24) & 0xF;
+    if (format != 4 && format != 5) {
+        o.add("-- format de plan %u : échantillon non supporté (seuls XRGB8888 et XBGR8888 le sont)\n", format);
+        return;
+    }
+    if (!g.width || !g.height || !g.pitch) {
+        o.add("-- dimensions nulles : échantillon impossible\n");
+        return;
+    }
+    if (g.tiling != 0 && g.tiling != 1) {
+        o.add("-- tiling %u : échantillon non supporté (linéaire et X-tiled seulement)\n", g.tiling);
+        return;
+    }
+    if (!regs || !mmioLen) {
+        o.add("-- BAR0 non mappé : échantillon impossible\n");
+        return;
+    }
+
+    uint32_t pixels[64] {};
+    bool lu[64] {};
+    unsigned black = 0, illegible = 0;
+    uint64_t sumR = 0, sumG = 0, sumB = 0;
+
+    // Une seule page mappée à la fois : on garde la dernière (les pixels voisins partagent souvent la page).
+    uint64_t cachedPhys = 0;
+    uint8_t *cachedVirt = nullptr;
+    IOMemoryDescriptor *cachedMd = nullptr;
+    IOMemoryMap *cachedMap = nullptr;
+
+    for (unsigned r = 0; r < 8; r++) {
+        for (unsigned c = 0; c < 8; c++) {
+            // Centre de chaque case de la grille 8x8 (évite le bord de la surface).
+            unsigned x = (g.width * (2 * c + 1)) / 16;
+            unsigned y = (g.height * (2 * r + 1)) / 16;
+            if (x >= g.width) x = g.width - 1;
+            if (y >= g.height) y = g.height - 1;
+            size_t off;
+            if (g.tiling == 0) {
+                off = static_cast<size_t>(y) * g.pitch + static_cast<size_t>(x) * 4;
+            } else {
+                // X-tiled : tuiles de 512 octets sur 8 lignes, rangées de tuiles distantes de « pitch ».
+                off = static_cast<size_t>(y / 8) * g.pitch + static_cast<size_t>(x / 128) * 512 +
+                      static_cast<size_t>(y % 8) * 512 + static_cast<size_t>(x % 128) * 4;
+            }
+            uint32_t gfx = g.surf + static_cast<uint32_t>(off);
+            uint32_t inPage = gfx & 0xFFFU;
+            uint64_t e = pte(gfx & ~0xFFFU);
+            uint32_t v = 0;
+            bool ok = false;
+            // Page absente de la GGTT (bit 0 = 0) ou adresse physique hors mémoire : pixel illisible.
+            if (e != ~0ULL && (e & 1)) {
+                uint64_t phys = e & 0x7FFFFFF000ULL;
+                if (phys && phys < 0x1000000000ULL) {
+                    if (phys != cachedPhys) {
+                        if (cachedMap) { cachedMap->release(); cachedMap = nullptr; }
+                        if (cachedMd) { cachedMd->release(); cachedMd = nullptr; }
+                        cachedVirt = nullptr;
+                        cachedPhys = 0;
+                        auto md = IOMemoryDescriptor::withPhysicalAddress(static_cast<IOPhysicalAddress>(phys), 4096, kIODirectionIn);
+                        if (md) {
+                            auto mp = md->map(kIOMapInhibitCache);
+                            if (mp) {
+                                cachedMd = md;
+                                cachedMap = mp;
+                                cachedPhys = phys;
+                                cachedVirt = reinterpret_cast<uint8_t *>(mp->getVirtualAddress());
+                            } else {
+                                md->release();
+                            }
+                        }
+                    }
+                    if (cachedVirt) {
+                        v = *reinterpret_cast<const volatile uint32_t *>(cachedVirt + inPage);
+                        ok = true;
+                    }
+                }
+            }
+            unsigned i = r * 8 + c;
+            if (!ok) {
+                illegible++;
+                lu[i] = false;
+            } else {
+                lu[i] = true;
+                pixels[i] = v;
+                if ((v & 0x00FFFFFF) == 0) black++;   // noir : on ignore le byte haut (X)
+                // XRGB8888 : octets B,G,R,X ; XBGR8888 : octets R,G,B,X (le mot 32 bits est lu en petit-boutiste).
+                sumR += format == 4 ? ((v >> 16) & 0xFF) : (v & 0xFF);
+                sumG += (v >> 8) & 0xFF;
+                sumB += format == 4 ? (v & 0xFF) : ((v >> 16) & 0xFF);
+            }
+        }
+    }
+    if (cachedMap) cachedMap->release();
+    if (cachedMd) cachedMd->release();
+
+    for (unsigned r = 0; r < 8; r++) {
+        o.add("-- ");
+        for (unsigned c = 0; c < 8; c++) {
+            unsigned i = r * 8 + c;
+            if (lu[i]) o.add("%08x ", pixels[i]);
+            else o.add("%s ", "  ------");
+        }
+        o.add("\n");
+    }
+    unsigned lus = 64 - illegible;
+    o.add("-- %u pixels lus, %u illisibles (PTE absente ou adresse hors mémoire), %u noirs (0x000000, byte haut ignoré)\n",
+          lus, illegible, black);
+    if (lus)
+        o.add("-- moyenne R=%u G=%u B=%u\n", static_cast<unsigned>(sumR / lus), static_cast<unsigned>(sumG / lus),
+              static_cast<unsigned>(sumB / lus));
+    if (black == 64)
+        o.add("IMAGEM PRETA NA MEMORIA (les 64 pixels valent 0x000000)\n");
+    else if (black)
+        o.add("-- image partiellement noire (%u pixels noirs sur 64)\n", black);
+}
+
+// 001 : despejo à la demande. La sysctl debug.glkfb.dump (écriture : root seulement) planifie un despejo
+// complet dans un thread_call (jamais dans le contexte de la sysctl). Un seul despejo à la fois : une
+// écriture pendant un despejo est ignorée (message dans le journal).
+thread_call_t dumpCall {nullptr};
+volatile SInt32 dumpBusy {0};      // 1 pendant un despejo
+volatile SInt32 dumpCount {0};    // despejos manuels terminés
+volatile unsigned dumpSeq {0};    // numéro du despejo demandé (nom du fichier)
+
+void dumpTick(thread_call_param_t, thread_call_param_t) {
+    unsigned n = dumpSeq;
+    SYSLOG("glkdiag", "despejo manuel %u : début", n);
+    if (ensureMmio()) {
+        Text o;
+        if (o.init(512 * 1024)) {
+            o.add("glkdiag GLKFBPatch despejo manuel %u (%u ms après le chargement du FB KBL)\n", n, msSinceStart());
+            if (igpu) doPci(o);
+            doFull(o);
+            doGtt(o);
+            doFences(o);
+            doPsr(o);
+            doGamma(o);
+            doSample(o);
+            char path[112];
+            snprintf(path, sizeof(path), "/var/log/glkfb-%s-m%u-regs.txt", bootStamp, n);
+            writeFilePath(path, o.buf, o.len);
+            o.free();
+        }
+    } else {
+        SYSLOG("glkdiag", "despejo manuel %u : BAR0 indisponible", n);
+    }
+    OSAddAtomic(1, &dumpCount);
+    OSAddAtomic(-1, &dumpBusy);
+    SYSLOG("glkdiag", "despejo manuel %u : terminé (%d despejos)", n, static_cast<int>(OSAddAtomic(0, &dumpCount)));
+}
+
+// 001 : sysctl debug.glkfb.dump. Écriture (root seulement) = demande de despejo, lecture = nombre de
+// despejos manuels déjà faits.
+int sysctlDump(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newfunc) {
+        // Écriture : root obligatoire (CTLFLAG_RW sans CTLFLAG_ANYBODY, plus ce contrôle explicite).
+        if (!req->p || proc_suser(req->p) == 0) {
+            SYSLOG("glkdiag", "sysctl debug.glkfb.dump : écriture refusée (root requis)");
+            return EPERM;
+        }
+        int32_t v = 0;
+        if (SYSCTL_IN(req, &v, sizeof(v)) != 0) {
+            SYSLOG("glkdiag", "sysctl debug.glkfb.dump : lecture de la valeur impossible");
+            return EINVAL;
+        }
+        if (v <= 0) {
+            SYSLOG("glkdiag", "sysctl debug.glkfb.dump : valeur %d ignorée (il faut un entier > 0)", v);
+            return 0;
+        }
+        if (!dumpCall) {
+            SYSLOG("glkdiag", "sysctl debug.glkfb.dump : aucun thread_call disponible");
+            return ENOENT;
+        }
+        // Test-and-set atomique : un despejo à la fois.
+        if (OSAddAtomic(1, &dumpBusy) != 1) {
+            OSAddAtomic(-1, &dumpBusy);
+            SYSLOG("glkdiag", "sysctl debug.glkfb.dump : un despejo est déjà en cours, demande %d ignorée", v);
+            return 0;
+        }
+        dumpSeq = static_cast<unsigned>(v);
+        thread_call_enter_delayed(dumpCall, mach_absolute_time() + 1000000);   // ~1 ms
+        SYSLOG("glkdiag", "sysctl debug.glkfb.dump : despejo manuel %d demandé", v);
+        return 0;
+    }
+    // Lecture : combien de despejos manuels ont été faits.
+    int32_t v = static_cast<int32_t>(OSAddAtomic(0, &dumpCount));
+    return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
+// 001 : la sysctl n'existe qu'avec -glkfbdiag (jamais avec -glkfbnodiag, jamais sans diagnostic).
+// Enregistrée à la main (sysctl_register_oid) : le MIB n'a pas de « linker set » dans ce SDK.
+SYSCTL_PROC(_debug, OID_AUTO, glkfb_dump, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlDump, "I",
+            "GLKFBPatch : despejo de diagnostic à la demande (écriture : root)");
+
+void dumpSysctlInstall() {
+    static bool done {false};
+    if (done) return;
+    done = true;
+    dumpCall = thread_call_allocate(dumpTick, nullptr);
+    if (!dumpCall) {
+        SYSLOG("glkdiag", "thread_call du despejo manuel : allocation impossible");
+        return;
+    }
+    sysctl_register_oid(&sysctl__debug_glkfb_dump);
+    SYSLOG("glkdiag", "sysctl debug.glkfb.dump enregistrée (écriture : root seulement)");
+}
+
 void serializeEntry(Text &o, IORegistryEntry *e, int depth) {
     if (!e || depth > 3) return;
     char path[256]; int len = sizeof(path);
@@ -432,16 +800,11 @@ void serializeEntry(Text &o, IORegistryEntry *e, int depth) {
 }
 
 void doShot(unsigned t) {
-    uint32_t ctl = rd(0x70180), stride = rd(0x70188), size = rd(0x70190), surf = rd(0x7019C) & ~0xFFFU;
-    unsigned tiling = (ctl >> 10) & 7;
-    unsigned unit = tiling == 0 ? 64 : (tiling == 1 ? 512 : 128);
-    size_t pitch = (stride & 0x3FF) * unit;
-    size_t h = ((size >> 16) & 0x1FFF) + 1;
-    // Une surface Y-tilée s'étend sur des bandes de 32 lignes, X-tilée de 8 : on arrondit.
-    size_t rows = tiling == 0 ? h : ((h + 31) / 32) * 32;
-    size_t bytes = pitch * rows;
-    if (!(ctl >> 31) || !pitch || bytes > 16 * 1024 * 1024) {
-        SYSLOG("glkdiag", "capture ignoree : plan %s, pitch %lu, %lu octets", (ctl >> 31) ? "actif" : "inactif", pitch, bytes);
+    PlaneGeom g = planeGeom();
+    uint32_t surf = g.surf & ~0xFFFU;
+    size_t pitch = g.pitch, rows = g.rows, bytes = g.bytes;
+    if (!g.enabled || !pitch || bytes > 16 * 1024 * 1024) {
+        SYSLOG("glkdiag", "capture ignoree : plan %s, pitch %lu, %lu octets", g.enabled ? "actif" : "inactif", pitch, bytes);
         return;
     }
     auto ap = igpu->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
@@ -455,7 +818,7 @@ void doShot(unsigned t) {
     if (!buf) { ap->release(); return; }
     // En-tête de 64 octets pour l'outil d'analyse.
     memset(buf, 0, 64);
-    uint32_t hdr[8] {0x4B4C4731 /* 'GLK1' */, ctl, stride, size, surf, (uint32_t)pitch, (uint32_t)rows, rd(0x701A4)};
+    uint32_t hdr[8] {0x4B4C4731 /* 'GLK1' */, g.ctl, g.strideReg, g.sizeReg, surf, (uint32_t)pitch, (uint32_t)rows, g.offset};
     memcpy(buf, hdr, sizeof(hdr));
     auto src = reinterpret_cast<volatile uint32_t *>(ap->getVirtualAddress() + surf);
     auto dst = reinterpret_cast<uint32_t *>(buf + 64);
@@ -468,14 +831,10 @@ void doShot(unsigned t) {
 // Lit la surface directement en mémoire physique (adresse donnée par la PTE GGTT), sans passer par l'aperture.
 // Compare avec la lecture via l'aperture : identiques = pas de fence (mémoire linéaire si le contenu est une image propre).
 void doPhysShot(unsigned t) {
-    uint32_t ctl = rd(0x70180), stride = rd(0x70188), size = rd(0x70190), surf = rd(0x7019C) & ~0xFFFU;
-    unsigned tiling = (ctl >> 10) & 7;
-    unsigned unit = tiling == 0 ? 64 : (tiling == 1 ? 512 : 128);
-    size_t pitch = (stride & 0x3FF) * unit;
-    size_t h = ((size >> 16) & 0x1FFF) + 1;
-    size_t rows = tiling == 0 ? h : ((h + 31) / 32) * 32;
-    size_t bytes = pitch * rows;
-    if (!(ctl >> 31) || !pitch || bytes > 16 * 1024 * 1024) return;
+    PlaneGeom g = planeGeom();
+    uint32_t surf = g.surf & ~0xFFFU;
+    size_t pitch = g.pitch, rows = g.rows, bytes = g.bytes;
+    if (!g.enabled || !pitch || bytes > 16 * 1024 * 1024) return;
     // Pages physiques contiguës ? On vérifie la PTE de début et de fin.
     uint64_t p0 = pte(surf) & 0x7FFFFFF000ULL, p1 = pte(surf + static_cast<uint32_t>(bytes) - 0x1000) & 0x7FFFFFF000ULL;
     bool contig = p1 == p0 + bytes - 0x1000;
@@ -488,7 +847,7 @@ void doPhysShot(unsigned t) {
     auto buf = static_cast<uint8_t *>(IOMalloc(bytes + 64));
     if (buf) {
         memset(buf, 0, 64);
-        uint32_t hdr[8] {0x4B4C4731, ctl, stride, size, surf, (uint32_t)pitch, (uint32_t)rows, rd(0x701A4)};
+        uint32_t hdr[8] {0x4B4C4731, g.ctl, g.strideReg, g.sizeReg, surf, (uint32_t)pitch, (uint32_t)rows, g.offset};
         memcpy(buf, hdr, sizeof(hdr));
         auto src = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
         auto dst = reinterpret_cast<uint32_t *>(buf + 64);
@@ -745,7 +1104,7 @@ void tick(thread_call_param_t, thread_call_param_t) {
             o.add("glkdiag GLKFBPatch t=%us apres chargement du FB KBL\n", t);
             doPci(o);
             if (s.what & DLight) doLight(o, t);
-            if (s.what & DFull) { doFull(o); doGtt(o); doFences(o); }
+            if (s.what & DFull) { doFull(o); doGtt(o); doFences(o); doPsr(o); doGamma(o); doSample(o); }
             if (s.what & DBlocks) doBlocks(o);
             writeFile("regs.txt", t, o.buf, o.len);
             o.free();
@@ -806,12 +1165,14 @@ static void glkFlagsInit() {
 
 void glkDiagStart() {
     glkFlagsInit();
-    if (call || !diagOn) return;
+    if (!diagOn) return;
+    if (call) return;
     {
         clock_sec_t sec; clock_usec_t usec;
         clock_get_calendar_microtime(&sec, &usec);
         snprintf(bootStamp, sizeof(bootStamp), "%lu", static_cast<unsigned long>(sec));
     }
+    dumpSysctlInstall();   // 001 : sysctl debug.glkfb.dump (écriture : root seulement)
     traceBuf = static_cast<char *>(IOMalloc(traceCap));
     call = thread_call_allocate(tick, nullptr);
     if (!call) { SYSLOG("glkdiag", "thread_call_allocate echoue"); return; }

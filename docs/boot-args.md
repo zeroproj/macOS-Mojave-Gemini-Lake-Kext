@@ -51,8 +51,11 @@
 
 | Boot-arg | Effect |
 |---|---|
-| `-glkfbdiag` | Enable tracing and timed hardware dumps to `/var/log/glkfb-*` (off by default). |
+| `-glkfbdiag` | Enable tracing and timed hardware dumps to `/var/log/glkfb-*` (off by default). Also registers the sysctl `debug.glkfb.dump` (on-demand dump, write only by root). |
 | `-glkfbnodiag` | Minimal mode: only the cache snooping fix on the accelerator side. |
 | `-glkfbnoshot` | With `-glkfbdiag`: no framebuffer captures (16 MB each). |
 | `-glkfbdbuf`, `-glkfblinear`, `-glkfbcycle` | Display engine experiments (with `-glkfbdiag`). |
 | `-glkfbdbg`, `-glkfbbeta` | Standard Lilu debug / beta switches for this plugin. |
+
+The register dumps of the `DFull` steps also contain the PSR, GAMA and AMOSTRA sections, and the sysctl
+`debug.glkfb.dump` asks for one of these dumps at any moment (see [troubleshooting.md](troubleshooting.md)).
