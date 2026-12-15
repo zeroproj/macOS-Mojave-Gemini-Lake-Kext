@@ -32,6 +32,9 @@
 //   - 1.7 : -glkfbcycle : défilement en direct des variantes du plan 1A (tiling / ordre RGB), voir cycleTick
 //   - 001 : PSR (auto-refresh) du transcodeur EDP, table de gama du pipe A, échantillon de 64 pixels de la
 //     surface affichée ; despejo à la demande par la sysctl debug.glkfb.dump (écriture : root seulement)
+//   - 001 (R1) : sysctl debug.glkfb.dump sous le noeud debug.glkfb ; occupation par OSCompareAndSwap ;
+//     lecture distinguée par req->newptr ; despejo manuel et étapes automatiques sérialisés par un IOLock ;
+//     PLANE_OFFSET_1_A appliqué à l'échantillon ; géométrie X-tiled corrigée (tuiles de 4 Ko sur 8 lignes)
 // Boot-args : -glkfbnodiag (aucun diag), -glkfbnoshot (pas de capture), -glkfblinear, -glkfbdbuf (expériences).
 
 #include <Headers/kern_api.hpp>
@@ -50,6 +53,12 @@
 #include <kern/clock.h>
 #include "glkdiag.hpp"
 #include "bmi2hook.hpp"
+
+// USER_ADDR_NULL : normalement fourni par le SDK (mach/vm_types.h). On le définit au cas où le SDK
+// utilisé ne l'aurait pas : c'est la seule façon de distinguer une lecture d'une écriture (req->newptr).
+#ifndef USER_ADDR_NULL
+#define USER_ADDR_NULL ((user_addr_t)0)
+#endif
 
 namespace {
 
@@ -277,7 +286,7 @@ void trace(const char *fmt, ...) {
     memcpy(traceBuf + at, line, len);
 }
 
-void writeFile(const char *kind, unsigned t, void *data, size_t size);
+int writeFile(const char *kind, unsigned t, void *data, size_t size);
 void flushTrace(unsigned t) {
     if (!traceBuf) return;
     size_t len = static_cast<size_t>(traceLen);
@@ -295,16 +304,18 @@ void stateStr(char *out, size_t n) {
 char bootStamp[16] {"0"};   // 1.6 : secondes epoch au démarrage du diag, dans chaque nom de fichier (pas d'écrasement entre boots)
 
 // 001 : un seul endroit écrit un fichier : le nom est construit par l'appelant (étapes automatiques ou
-// despejo manuel « m<N> »).
-void writeFilePath(const char *path, void *data, size_t size) {
+// despejo manuel « m<N> »). La valeur de retour est celle de l'écriture (0 = succès) : le despejo manuel
+// ne compte que si le fichier a réellement été écrit.
+int writeFilePath(const char *path, void *data, size_t size) {
     int err = FileIO::writeBufferToFile(path, data, size);
     SYSLOG("glkdiag", "%s : %lu octets, err %d", path, size, err);
+    return err;
 }
 
-void writeFile(const char *kind, unsigned t, void *data, size_t size) {
+int writeFile(const char *kind, unsigned t, void *data, size_t size) {
     char path[112];
     snprintf(path, sizeof(path), "/var/log/glkfb-%s-%03u-%s", bootStamp, t, kind);
-    writeFilePath(path, data, size);
+    return writeFilePath(path, data, size);
 }
 
 void doPci(Text &o) {
@@ -351,7 +362,7 @@ struct PlaneGeom {
     unsigned strideUnits {0};
     unsigned width {0}, height {0};
     size_t pitch {0};        // octets par ligne
-    size_t rows {0};         // lignes occupées (arrondies à 32 pour les surfaces tuilées)
+    size_t rows {0};         // lignes occupées (arrondies à 8 lignes pour le X-tiled, 32 pour le Y-tiled)
     size_t bytes {0};        // taille de la surface balayée
     bool enabled {false};
 };
@@ -369,8 +380,10 @@ PlaneGeom planeGeom() {
     g.pitch = g.strideUnits * g.unit;
     g.width = (g.sizeReg & 0x1FFF) + 1;
     g.height = ((g.sizeReg >> 16) & 0x1FFF) + 1;
-    // Une surface Y-tilée s'étend sur des bandes de 32 lignes, X-tilée de 8 : on arrondit.
-    g.rows = g.tiling == 0 ? g.height : ((g.height + 31) / 32) * 32;
+    // Une surface Y-tilée s'étend sur des bandes de 32 lignes, X-tilée sur des bandes de 8 lignes
+    // (la tuile X fait 4 Ko = 512 octets x 8 lignes) : on arrondit la hauteur sur la bande.
+    g.rows = g.tiling == 0 ? g.height :
+             g.tiling == 1 ? ((g.height + 7) / 8) * 8 : ((g.height + 31) / 32) * 32;
     g.bytes = g.pitch * g.rows;
     g.enabled = (g.ctl >> 31) & 1;
     return g;
@@ -383,7 +396,7 @@ void doFull(Text &o) {
     PlaneGeom g = planeGeom();
     static const char *fmts[16] {"RGB565?", "?", "?", "?", "XRGB8888", "?", "XRGB2101010", "?", "YUV422", "?", "XRGB16161616F", "?", "NV12", "?", "?", "?"};
     static const char *tiles[8] {"linear", "X-tiled", "?", "?", "Y-tiled", "Yf-tiled", "?", "?"};
-    o.add("-- PLAN 1A : enable=%u format=%u(%s) tiling=%u(%s) rot=%u alpha=%u order_rgbx=%u\n",
+    o.add("-- PLAN 1A : enable=%u format=%u(%s) tiling=%u(%s) rot=%u alpha=%u ordre_RGBX=%u\n",
           g.ctl >> 31, (g.ctl >> 24) & 0xF, fmts[(g.ctl >> 24) & 0xF], g.tiling, tiles[g.tiling], g.ctl & 3, (g.ctl >> 4) & 3, (g.ctl >> 20) & 1);
     o.add("-- taille %ux%u, stride %u unites = %u octets (%u px a 4 o), surf %08x, offset x=%u y=%u\n",
           g.width, g.height, g.strideUnits, static_cast<unsigned>(g.pitch), static_cast<unsigned>(g.pitch / 4), g.surf,
@@ -401,19 +414,18 @@ void doFull(Text &o) {
           pp, pp >> 31, blc, blc >> 31, fr, du, fr ? (unsigned)((uint64_t)du * 100 / fr) : 0);
 }
 
-// 001 : état du PSR. i915 (intel/psr.c) : EDP_PSR_STATUS[31:29] = 1 SRDONACK, 2 SRDOFFACK, 3 AUXACK,
-// 4 SRDENT, 5 BUFON, 6 BUFOFF, 7 IDLE ; l'état 0 est refusé par l'i915 (« unknown »), la fiche le nomme
-// « SRDENT_ON ». On garde les noms de l'i915 et on affiche la valeur brute à côté.
+// 001 : état du PSR. Noms d'état de l'i915 v4.19 : 0 IDLE, 1 SRDONACK, 2 SRDENT, 3 BUFOFF, 4 BUFON,
+// 5 AUXACK, 6 SRDOFFACK ; l'état 7 n'a pas de nom connu ("?"). On affiche aussi la valeur brute.
 const char *psrStateName(unsigned v) {
     switch (v) {
+    case 0: return "IDLE";
     case 1: return "SRDONACK";
-    case 2: return "SRDOFFACK";
-    case 3: return "AUXACK";
-    case 4: return "SRDENT";
-    case 5: return "BUFON";
-    case 6: return "BUFOFF";
-    case 7: return "IDLE";
-    default: return "INCONNU";
+    case 2: return "SRDENT";
+    case 3: return "BUFOFF";
+    case 4: return "BUFON";
+    case 5: return "AUXACK";
+    case 6: return "SRDOFFACK";
+    default: return "?";
     }
 }
 
@@ -429,27 +441,31 @@ void doPsr(Text &o) {
     for (auto &r : psrRegs) o.add("%-16s %06x = %08x\n", r.name, r.off, rd(r.off));
     uint32_t ctl = rd(0x6F800), aux = rd(0x6F810), st = rd(0x6F840), perf = rd(0x6F844), p2 = rd(0x6F900);
     unsigned state = (st >> 29) & 7;
-    o.add("-- PSR_CTL : actif=%u (bit 31), demande d'arrêt=%u (bit 30)\n", ctl >> 31, (ctl >> 30) & 1);
-    o.add("-- PSR_AUX_CTL : AUX actif=%u (bit 26)\n", (aux >> 26) & 1);
+    o.add("-- PSR_CTL : actif=%u (bit 31), single frame=%u (bit 30)\n", ctl >> 31, (ctl >> 30) & 1);
+    // AUX_CTL : valeur brute seulement (le bit 26 n'est pas « AUX actif », on ne conclut rien dessus).
+    o.add("-- PSR_AUX_CTL : %08x (valeur brute)\n", aux);
     o.add("-- PSR_STATUS : état=%u (%s) [bits 31:29]\n", state, psrStateName(state));
-    o.add("-- PSR_PERF_CNT : entrées SRD terminées=%u [bits 7:0]\n", perf & 0xFF);
+    o.add("-- PSR_PERF_CNT : compteur=%u [bits 23:0]\n", perf & 0xFFFFFF);
     o.add("-- PSR2_CTL : actif=%u (bit 31) ; PSR2_STATUS %08x\n", p2 >> 31, rd(0x6F940));
-    if ((ctl >> 31) && state == 7)
-        o.add("-- PSR actif et au repos : le panneau est en auto-refresh (un cadre noir peut venir de là)\n");
 }
 
-// 001 : table de gama du pipe A. GAMMA_MODE_A donne le mode (0 = 8 bits hérité, 1 = 10 bits de précision,
-// 2 = split, 3 = 12 bits interpolé). La table héritée (256 entrées) est lue directement en 0x4A000 ; la table
+// 001 : table de gama du pipe A. GAMMA_MODE_A (masque 0x3) donne le mode (0 = 8 bits, 1 = 10 bits,
+// 2 = 12 bits, 3 = split). La table héritée (256 entrées) est lue directement en 0x4A000 ; la table
 // de précision est lue par le couple PREC_PAL_INDEX_A / PREC_PAL_DATA_A avec auto-incrément (bit 15 de
 // l'index). Seule écriture : PREC_PAL_INDEX_A, dont la valeur est sauvegardée puis restaurée (contrôlé ici).
+// La profondeur de la table de précision suit le mode (8 bits -> 256 entrées, 10 bits -> 1024, 12 bits ->
+// 4096 ; split -> 1024).
 void doGamma(Text &o) {
     uint32_t modeReg = rd(0x4A480);
-    unsigned mode = modeReg & 0xF;
-    const char *modeName = mode == 0 ? "8 bits hérité" : mode == 1 ? "10 bits précision" :
-                           mode == 2 ? "split" : mode == 3 ? "12 bits interpolé" : "inconnu";
+    unsigned mode = modeReg & 0x3;
+    const char *modeName = mode == 0 ? "8 bits" : mode == 1 ? "10 bits" :
+                           mode == 2 ? "12 bits" : mode == 3 ? "split" : "inconnu";
+    unsigned precEntries = mode == 0 ? 256 : mode == 1 ? 1024 : mode == 2 ? 4096 : 1024;
     o.add("== GAMA (pipe A)\n");
     o.add("GAMMA_MODE_A        4a480 = %08x (mode %u : %s)\n", modeReg, mode, modeName);
-    o.add("PLANE_COLOR_CTL_1_A 701cc = %08x (bits de gama/CSC du plan)\n", rd(0x701CC));
+    uint32_t cc = rd(0x701CC);
+    o.add("PLANE_COLOR_CTL_1_A 701cc = %08x (PIPE_GAMMA_ENABLE=%u bit 30, PIPE_CSC_ENABLE=%u bit 23, PLANE_GAMMA_DISABLE=%u bit 13)\n",
+          cc, (cc >> 30) & 1, (cc >> 23) & 1, (cc >> 13) & 1);
     o.add("CSC_MODE_A          49028 = %08x (mode CSC)\n", rd(0x49028));
     o.add("PIPE_BOTTOM_COLOR_A 70034 = %08x (couleur du bas du pipe)\n", rd(0x70034));
 
@@ -471,12 +487,15 @@ void doGamma(Text &o) {
     o.add("-- entrées : 0=%08x 1/4=%08x 1/2=%08x 3/4=%08x dernière=%08x\n", e0, eq1, eq2, eq3, elast);
     if (lo == 0 && hi == 0) o.add("GAMA PRETA (table héritée : toutes les entrées valent 0)\n");
 
-    if (!regs) {
-        o.add("-- table de précision : BAR0 non mappé, lecture impossible\n");
+    // Table de précision : les deux registres doivent être dans BAR0, sinon on n'écrit rien du tout
+    // (une écriture hors BAR0 serait un accès mémoire invalide).
+    if (!regs || 0x4A400 + 4 > mmioLen || 0x4A404 + 4 > mmioLen) {
+        o.add("-- table de précision : BAR0 court (PREC_PAL_INDEX_A 4a400 / PREC_PAL_DATA_A 4a404 hors du BAR0 de %lu octets) : lecture impossible\n",
+              static_cast<unsigned long>(mmioLen));
+        SYSLOG("glkdiag", "table de précision : BAR0 court (%lu octets), lecture annulée", static_cast<unsigned long>(mmioLen));
         return;
     }
     // Table de précision : auto-incrément (bit 15 de l'index). L'index est restauré après la lecture.
-    const unsigned precEntries = 1024;   // 10 bits par composante : 1024 entrées
     uint32_t saved = rd(0x4A400);
     regs[0x4A400 / 4] = 0x8000;          // index 0 + auto-incrément
     uint32_t plo = 0xFFFFFFFF, phi = 0, p0 = 0, p1 = 0, p2 = 0, p3 = 0, plast = 0;
@@ -495,8 +514,8 @@ void doGamma(Text &o) {
     uint32_t after = rd(0x4A400);        // l'index a dû auto-incrémenter
     regs[0x4A400 / 4] = saved;           // restauration
     uint32_t restored = rd(0x4A400);
-    o.add("-- table de précision (%u entrées via PREC_PAL) : min %08x, max %08x, entrées nulles %u/%u\n",
-          precEntries, plo, phi, pzeros, precEntries);
+    o.add("-- table de précision (%u entrées via PREC_PAL, mode %u) : min %08x, max %08x, entrées nulles %u/%u\n",
+          precEntries, mode, plo, phi, pzeros, precEntries);
     o.add("-- entrées : 0=%08x 1/4=%08x 1/2=%08x 3/4=%08x dernière=%08x\n", p0, p1, p2, p3, plast);
     if (plo == 0 && phi == 0) o.add("GAMA PRETA (table de précision : toutes les entrées valent 0)\n");
     o.add("-- PREC_PAL_INDEX_A : avant %08x, après lecture %08x, restauré %08x (%s)\n", saved, after, restored,
@@ -553,16 +572,24 @@ void doGtt(Text &o) {
 // ni le plan, ni la mémoire, ni les registres ne sont modifiés.
 void doSample(Text &o) {
     PlaneGeom g = planeGeom();
+    unsigned format = (g.ctl >> 24) & 0xF;
+    // PLANE_CTL bit 20 : ordre des canaux. 1 = RGBX (R en byte 0, format XBGR8888), 0 = BGRX (R en byte 2,
+    // format XRGB8888).
+    bool rgbx = ((g.ctl >> 20) & 1) != 0;
+    // PLANE_OFFSET_1_A : position du plan (x bits 12:0, y bits 28:16), appliquée aux coordonnées avant
+    // le calcul du décalage dans la surface.
+    uint64_t ox = g.offset & 0x1FFFULL;
+    uint64_t oy = (g.offset >> 16) & 0x1FFFULL;
     o.add("== AMOSTRA (64 pixels de la surface affichée)\n");
-    o.add("-- plan 1A : surf %08x, pitch %u octets, tiling %u, taille %ux%u, format %u\n",
-          g.surf, static_cast<unsigned>(g.pitch), g.tiling, g.width, g.height, (g.ctl >> 24) & 0xF);
+    o.add("-- plan 1A : surf %08x, pitch %u octets, tiling %u, taille %ux%u, format %u, offset x=%u y=%u, ordre RGBX=%u\n",
+          static_cast<unsigned>(g.surf & ~0xFFFU), static_cast<unsigned>(g.pitch), g.tiling, g.width, g.height, format,
+          static_cast<unsigned>(ox), static_cast<unsigned>(oy), rgbx ? 1U : 0U);
     if (!g.enabled) {
         o.add("-- plan désactivé (PLANE_CTL_1_A bit 31 = 0) : aucune lecture mémoire\n");
         return;
     }
-    unsigned format = (g.ctl >> 24) & 0xF;
-    if (format != 4 && format != 5) {
-        o.add("-- format de plan %u : échantillon non supporté (seuls XRGB8888 et XBGR8888 le sont)\n", format);
+    if (format != 4) {
+        o.add("-- format de plan %u : échantillon non supporté (seul le format 4, 8888, l'est)\n", format);
         return;
     }
     if (!g.width || !g.height || !g.pitch) {
@@ -582,6 +609,8 @@ void doSample(Text &o) {
     bool lu[64] {};
     unsigned black = 0, illegible = 0;
     uint64_t sumR = 0, sumG = 0, sumB = 0;
+    // PLANE_SURF_1_A est aligné sur la page (les 12 bits de poids faible sont ignorés).
+    uint64_t surf = g.surf & ~0xFFFULL;
 
     // Une seule page mappée à la fois : on garde la dernière (les pixels voisins partagent souvent la page).
     uint64_t cachedPhys = 0;
@@ -596,17 +625,25 @@ void doSample(Text &o) {
             unsigned y = (g.height * (2 * r + 1)) / 16;
             if (x >= g.width) x = g.width - 1;
             if (y >= g.height) y = g.height - 1;
-            size_t off;
+            // PLANE_OFFSET_1_A est appliqué aux coordonnées avant le calcul du décalage dans la surface.
+            uint64_t px = x + ox, py = y + oy;
+            // Calcul en 64 bits : le décalage peut déborder l'espace d'adressage 32 bits.
+            uint64_t off;
             if (g.tiling == 0) {
-                off = static_cast<size_t>(y) * g.pitch + static_cast<size_t>(x) * 4;
+                off = py * g.pitch + px * 4;
             } else {
-                // X-tiled : tuiles de 512 octets sur 8 lignes, rangées de tuiles distantes de « pitch ».
-                off = static_cast<size_t>(y / 8) * g.pitch + static_cast<size_t>(x / 128) * 512 +
-                      static_cast<size_t>(y % 8) * 512 + static_cast<size_t>(x % 128) * 4;
+                // X-tiled : tuiles de 4 Ko (512 octets x 8 lignes) ; une bande de 8 lignes fait 8 x pitch.
+                off = (py / 8) * g.pitch * 8 + (px / 128) * 4096 + (py % 8) * 512 + (px % 128) * 4;
             }
-            uint32_t gfx = g.surf + static_cast<uint32_t>(off);
-            uint32_t inPage = gfx & 0xFFFU;
-            uint64_t e = pte(gfx & ~0xFFFU);
+            unsigned i = r * 8 + c;
+            // Décalage hors surface (pitch x lignes) ou débordement d'adresse : pixel illisible.
+            if (off >= g.bytes || surf + off > 0xFFFFFFFFULL) {
+                illegible++;
+                continue;
+            }
+            uint64_t gfx = surf + off;
+            uint32_t inPage = static_cast<uint32_t>(gfx & 0xFFFU);
+            uint64_t e = pte(static_cast<uint32_t>(gfx & ~0xFFFULL));
             uint32_t v = 0;
             bool ok = false;
             // Page absente de la GGTT (bit 0 = 0) ou adresse physique hors mémoire : pixel illisible.
@@ -637,7 +674,6 @@ void doSample(Text &o) {
                     }
                 }
             }
-            unsigned i = r * 8 + c;
             if (!ok) {
                 illegible++;
                 lu[i] = false;
@@ -645,10 +681,11 @@ void doSample(Text &o) {
                 lu[i] = true;
                 pixels[i] = v;
                 if ((v & 0x00FFFFFF) == 0) black++;   // noir : on ignore le byte haut (X)
-                // XRGB8888 : octets B,G,R,X ; XBGR8888 : octets R,G,B,X (le mot 32 bits est lu en petit-boutiste).
-                sumR += format == 4 ? ((v >> 16) & 0xFF) : (v & 0xFF);
+                // PLANE_CTL bit 20 : 0 = ordre BGRX (XRGB8888 : octets B,G,R,X), 1 = ordre RGBX
+                // (XBGR8888 : octets R,G,B,X). Le mot 32 bits est lu en petit-boutiste.
+                sumR += rgbx ? (v & 0xFF) : ((v >> 16) & 0xFF);
                 sumG += (v >> 8) & 0xFF;
-                sumB += format == 4 ? (v & 0xFF) : ((v >> 16) & 0xFF);
+                sumB += rgbx ? ((v >> 16) & 0xFF) : (v & 0xFF);
             }
         }
     }
@@ -665,7 +702,7 @@ void doSample(Text &o) {
         o.add("\n");
     }
     unsigned lus = 64 - illegible;
-    o.add("-- %u pixels lus, %u illisibles (PTE absente ou adresse hors mémoire), %u noirs (0x000000, byte haut ignoré)\n",
+    o.add("-- %u pixels lus, %u illisibles (PTE absente, adresse hors mémoire, décalage hors surface ou débordement), %u noirs (0x000000, byte haut ignoré)\n",
           lus, illegible, black);
     if (lus)
         o.add("-- moyenne R=%u G=%u B=%u\n", static_cast<unsigned>(sumR / lus), static_cast<unsigned>(sumG / lus),
@@ -680,13 +717,20 @@ void doSample(Text &o) {
 // complet dans un thread_call (jamais dans le contexte de la sysctl). Un seul despejo à la fois : une
 // écriture pendant un despejo est ignorée (message dans le journal).
 thread_call_t dumpCall {nullptr};
-volatile SInt32 dumpBusy {0};      // 1 pendant un despejo
-volatile SInt32 dumpCount {0};    // despejos manuels terminés
+volatile SInt32 dumpBusy {0};      // 1 pendant un despejo (test-and-set par OSCompareAndSwap)
+volatile SInt32 dumpCount {0};     // despejos manuels terminés (fichier écrit avec succès)
 volatile unsigned dumpSeq {0};    // numéro du despejo demandé (nom du fichier)
+
+// 001 : le même IOLock sérialise le despejo manuel et les étapes automatiques (tick) : sans lui, les deux
+// despejos pourraient se croiser (registres lus à mi-parcours, fichiers écrits en même temps).
+IOLock *dumpLock {nullptr};
 
 void dumpTick(thread_call_param_t, thread_call_param_t) {
     unsigned n = dumpSeq;
     SYSLOG("glkdiag", "despejo manuel %u : début", n);
+    // Même verrou que tick() : le despejo manuel ne croise pas une étape automatique.
+    if (dumpLock) IOLockLock(dumpLock);
+    bool written = false;
     if (ensureMmio()) {
         Text o;
         if (o.init(512 * 1024)) {
@@ -700,23 +744,30 @@ void dumpTick(thread_call_param_t, thread_call_param_t) {
             doSample(o);
             char path[112];
             snprintf(path, sizeof(path), "/var/log/glkfb-%s-m%u-regs.txt", bootStamp, n);
-            writeFilePath(path, o.buf, o.len);
+            written = (writeFilePath(path, o.buf, o.len) == 0);
             o.free();
         }
     } else {
         SYSLOG("glkdiag", "despejo manuel %u : BAR0 indisponible", n);
     }
-    OSAddAtomic(1, &dumpCount);
-    OSAddAtomic(-1, &dumpBusy);
-    SYSLOG("glkdiag", "despejo manuel %u : terminé (%d despejos)", n, static_cast<int>(OSAddAtomic(0, &dumpCount)));
+    if (dumpLock) IOLockUnlock(dumpLock);
+    // Le compteur ne bouge que si le fichier a été écrit : on ne compte que des despejos exploitables.
+    if (written) OSAddAtomic(1, &dumpCount);
+    // Libération de l'occupation dans tous les cas (despejo réussi ou non).
+    OSCompareAndSwap(1, 0, &dumpBusy);
+    SYSLOG("glkdiag", "despejo manuel %u : %s (%d despejos)", n, written ? "terminé" : "échec d'écriture",
+           static_cast<int>(OSAddAtomic(0, &dumpCount)));
 }
 
 // 001 : sysctl debug.glkfb.dump. Écriture (root seulement) = demande de despejo, lecture = nombre de
 // despejos manuels déjà faits.
 int sysctlDump(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-    if (req->newfunc) {
+    // Le XNU renseigne newfunc aussi pour une lecture : c'est newptr qui distingue les deux
+    // (USER_ADDR_NULL = lecture).
+    if (req->newptr != USER_ADDR_NULL) {
         // Écriture : root obligatoire (CTLFLAG_RW sans CTLFLAG_ANYBODY, plus ce contrôle explicite).
-        if (!req->p || proc_suser(req->p) == 0) {
+        // proc_suser() vaut 0 pour un processus root : on refuse dès que la valeur est différente de 0.
+        if (!req->p || proc_suser(req->p) != 0) {
             SYSLOG("glkdiag", "sysctl debug.glkfb.dump : écriture refusée (root requis)");
             return EPERM;
         }
@@ -733,9 +784,8 @@ int sysctlDump(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
             SYSLOG("glkdiag", "sysctl debug.glkfb.dump : aucun thread_call disponible");
             return ENOENT;
         }
-        // Test-and-set atomique : un despejo à la fois.
-        if (OSAddAtomic(1, &dumpBusy) != 1) {
-            OSAddAtomic(-1, &dumpBusy);
+        // Test-and-set atomique (OSCompareAndSwap renvoie vrai si l'échange a eu lieu) : un despejo à la fois.
+        if (!OSCompareAndSwap(0, 1, &dumpBusy)) {
             SYSLOG("glkdiag", "sysctl debug.glkfb.dump : un despejo est déjà en cours, demande %d ignorée", v);
             return 0;
         }
@@ -751,7 +801,9 @@ int sysctlDump(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 
 // 001 : la sysctl n'existe qu'avec -glkfbdiag (jamais avec -glkfbnodiag, jamais sans diagnostic).
 // Enregistrée à la main (sysctl_register_oid) : le MIB n'a pas de « linker set » dans ce SDK.
-SYSCTL_PROC(_debug, OID_AUTO, glkfb_dump, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlDump, "I",
+// Le nom est debug.glkfb.dump : un nœud « glkfb » sous « debug », puis l'OID « dump » sous ce nœud.
+SYSCTL_NODE(_debug, OID_AUTO, glkfb, CTLFLAG_RD, nullptr, "GLKFBPatch : diagnostic de l'affichage");
+SYSCTL_PROC(_debug_glkfb, OID_AUTO, dump, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, sysctlDump, "I",
             "GLKFBPatch : despejo de diagnostic à la demande (écriture : root)");
 
 void dumpSysctlInstall() {
@@ -763,6 +815,8 @@ void dumpSysctlInstall() {
         SYSLOG("glkdiag", "thread_call du despejo manuel : allocation impossible");
         return;
     }
+    // Le nœud d'abord, puis l'OID « dump » qui se rattache à lui (l'ordre compte).
+    sysctl_register_oid(&sysctl__debug_glkfb);
     sysctl_register_oid(&sysctl__debug_glkfb_dump);
     SYSLOG("glkdiag", "sysctl debug.glkfb.dump enregistrée (écriture : root seulement)");
 }
@@ -1096,6 +1150,8 @@ void dbufKeep() {
 
 void tick(thread_call_param_t, thread_call_param_t) {
     if (stepIdx >= arrsize(steps)) return;
+    // Même verrou que le despejo manuel : une étape automatique ne croise pas un despejo à la demande.
+    if (dumpLock) IOLockLock(dumpLock);
     auto &s = steps[stepIdx];
     unsigned t = s.t;
     if (ensureMmio()) {
@@ -1143,6 +1199,7 @@ void tick(thread_call_param_t, thread_call_param_t) {
     } else {
         SYSLOG("glkdiag", "fin du diagnostic");
     }
+    if (dumpLock) IOLockUnlock(dumpLock);
 }
 
 } // namespace
@@ -1171,6 +1228,11 @@ void glkDiagStart() {
         clock_sec_t sec; clock_usec_t usec;
         clock_get_calendar_microtime(&sec, &usec);
         snprintf(bootStamp, sizeof(bootStamp), "%lu", static_cast<unsigned long>(sec));
+    }
+    // IOLock unique (alloué une fois) : sérialise le despejo manuel et les étapes automatiques.
+    if (!dumpLock) {
+        dumpLock = IOLockAlloc();
+        if (!dumpLock) SYSLOG("glkdiag", "IOLock du diagnostic : allocation impossible");
     }
     dumpSysctlInstall();   // 001 : sysctl debug.glkfb.dump (écriture : root seulement)
     traceBuf = static_cast<char *>(IOMalloc(traceCap));
