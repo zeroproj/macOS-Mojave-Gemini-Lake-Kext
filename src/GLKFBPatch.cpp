@@ -22,6 +22,8 @@
 // 1.2 : diagnostic matériel différé (glkdiag.cpp), fichiers /var/log/glkfb-*.
 // 002 : correction du PWM de la lumière de fond (backlight.cpp) : l'écriture KBL du FB (0xC8254)
 //       est traduite en écriture Gemini Lake (FREQ1/DUTY1), et le niveau lu est recalculé.
+//       La correction n'est active que si le patch E (hwSetBacklight) a été appliqué et que les
+//       deux routes (WriteRegister32, hwGetCRTC) sont posées.
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_user.hpp>
@@ -118,6 +120,9 @@ static void onKextLoad(void *, KernelPatcher &patcher, size_t index, mach_vm_add
     }
     if (index != kblKext.loadIndex) return;
     unsigned ok = 0;
+    // 002 : le patch E (hwSetBacklight) est celui qui écrit le DUTY1 à la manière Gemini Lake :
+    // la correction du PWM ne vaut que s'il a été appliqué.
+    bool patchEOk = false;
     for (auto &p : glkPatches) {
         KernelPatcher::LookupPatch lp {&kblKext, p.find, p.repl, p.size, 1};
         patcher.clearError();
@@ -126,6 +131,7 @@ static void onKextLoad(void *, KernelPatcher &patcher, size_t index, mach_vm_add
         if (err == KernelPatcher::Error::NoError) {
             ok++;
             SYSLOG("glkfb", "patch %s OK", p.name);
+            if (p.name[0] == 'E' && p.name[1] == ' ') patchEOk = true;
         } else {
             SYSLOG("glkfb", "patch %s ECHEC (err %d)", p.name, static_cast<int>(err));
         }
@@ -135,7 +141,7 @@ static void onKextLoad(void *, KernelPatcher &patcher, size_t index, mach_vm_add
     glkDiagStart();
     glkDiagRoute(patcher, index, address, size);
     // 002 : correction du PWM de la lumière de fond (routes WriteRegister32 et hwGetCRTC).
-    glkBacklightRoute(patcher, index, address, size);
+    glkBacklightRoute(patcher, index, address, size, patchEOk);
 }
 
 // 2.0 : -glkfbigc. Le pilote Metal KBL décrit la cible à son compilateur de shaders (IGC, libigc.dylib) avec une

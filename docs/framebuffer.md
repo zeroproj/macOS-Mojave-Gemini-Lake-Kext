@@ -19,6 +19,8 @@ Boot-arg `-nodisplaysleepDC6` (WhateverGreen) is also recommended: deep display 
 
 Patch H is not a byte pattern but a route (`WriteRegister32` and `hwGetCRTC` of the Kaby Lake framebuffer), so it is not part of the `7/7 patches appliques` count: the log says `backlight : route WriteRegister32 OK` and `backlight : route hwGetCRTC OK` when it is in place. It is off with `-glkfbnopwm`, and its PWM period can be set with `glkfbpwm=<counts>` (see [boot-args.md](boot-args.md)).
 
+H only corrects the backlight if patch **E** was applied and both routes were installed; otherwise the log says `backlight : correction PWM inactive` (with the reason) and the Kaby Lake driver writes the backlight registers as it did before. While H translates a backlight write, it also puts the PWM back on (`BXT_BLC_PWM_CTL1`) after the frequency and the duty cycle have been written, because the Kaby Lake driver never re-enables it itself.
+
 ## Display buffer (DBUF)
 
 `uninitDisplayEngine` can turn off the display buffer power request, which blanks the panel on Gemini Lake. GLKFBPatch turns it back on right after the call (on by default, `-glkfbnodbuffix` to disable).

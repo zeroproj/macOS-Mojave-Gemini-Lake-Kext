@@ -40,6 +40,10 @@ Do **not** use `glkfbpwm` (nor `-glkfbnopwm`) together with WhateverGreen's `-ig
 WhateverGreen then programs the backlight registers itself, and the two would fight over
 `BXT_BLC_PWM_FREQ1` / `BXT_BLC_PWM_DUTY1`.
 
+The correction is only in place if the display patch **E** (`hwSetBacklight`) was applied and both
+routes were installed; when it is not, the log says `backlight : correction PWM inactive` and the
+backlight registers keep the Kaby Lake values.
+
 ## Preemption
 
 | Boot-arg | Effect |

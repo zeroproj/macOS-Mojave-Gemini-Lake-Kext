@@ -13,7 +13,7 @@ Developed and tested on an Unowhy Y13 (Celeron N4120, UHD 600). For the complete
 | Internal display, native resolution | Works |
 | Metal (WindowServer, Dock, effects, apps) | Works |
 | OpenGL (Grapher, Chess) | Works |
-| Backlight control | Works (patches E, F and H: the Kaby Lake backlight write is translated to the Gemini Lake PWM registers, period 96000 = 200 Hz) |
+| Backlight control | Pending validation on the notebook (ficha 002: patches E, F and H translate the Kaby Lake backlight write to the Gemini Lake PWM registers, period 96000 = 200 Hz) |
 | Sleep / wake | Not yet (needs the GLK display init sequence on wake) |
 | External display (HDMI) | Not tested |
 | Hardware video decode | Not tested |
