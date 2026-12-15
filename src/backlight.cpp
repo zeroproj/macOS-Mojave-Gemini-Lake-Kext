@@ -20,7 +20,7 @@
 #else
 // Le SDK de compilation peut ne pas fournir pexpert/pexpert.h : on déclare alors nous-mêmes la
 // fonction du noyau (même prototype que dans pexpert.h).
-extern "C" bool PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+extern "C" char *PE_boot_args(void);
 #endif
 
 namespace {
@@ -92,9 +92,11 @@ uint32_t fbMmioRead(void *that, unsigned long off) {
 
 // Une ligne de trace par événement, tant que la limite (50) n'est pas atteinte. Le compteur est
 // incrémenté atomiquement : deux appels concurrents ne peuvent pas dépasser la limite.
+// OSIncrementAtomic renvoie la valeur ANTERIEURE de l'atomic : « >= kTraceMax » laisse donc
+// passer les 50 premières lignes (valeurs précédentes 0..49) et refuse la suivante.
 bool traceSlot() {
     if (!backlightDiag) return false;
-    if (OSIncrementAtomic(&backlightTraces) > static_cast<SInt32>(kTraceMax)) return false;
+    if (OSIncrementAtomic(&backlightTraces) >= static_cast<SInt32>(kTraceMax)) return false;
     return true;
 }
 
@@ -188,34 +190,71 @@ void wGetCRTC(void *that, void *fb, void *path) {
     }
 }
 
-// Lecture du boot-arg glkfbpwm dans un tampon. Le noyau peut y écrire le texte (« 96000 ») ou,
-// quand la valeur est numérique, le nombre binaire (int) : on traite les deux cas.
-// Renvoie la valeur (dans out) et true si elle a pu être lue.
-bool parseFreqArg(const char *buf, size_t len, uint32_t &out) {
-    if (!buf || len < sizeof(int32_t)) return false;
+// Lecture du boot-arg glkfbpwm dans le TEXTE brut des boot-args.
+// PE_parse_boot_argn n'est pas utilisé : son tampon est ambigu (le noyau y écrit le nombre
+// binaire quand la valeur est numérique, et le texte sinon — 4295063296 deviendrait 96000 et
+// « aa » deviendrait 24929). PE_boot_args() renvoie la ligne de commande complète, où
+// « glkfbpwm=96000 » est une suite de caractères comme les autres.
 
-    if (buf[0] >= '0' && buf[0] <= '9') {
-        // Texte : uniquement des chiffres décimaux, 9 au plus (donc pas de débordement).
-        uint64_t v = 0;
-        size_t digits = 0;
-        for (size_t i = 0; i < len && buf[i]; i++) {
-            if (buf[i] < '0' || buf[i] > '9') return false;
-            if (++digits > 9u) return false;
-            v = v * 10 + static_cast<uint64_t>(buf[i] - '0');
-        }
-        if (digits == 0) return false;
-        out = static_cast<uint32_t>(v);      // v <= 999999999 : tient dans uint32_t
-        return true;
+// Résultat de l'analyse de la valeur brute de l'argument.
+enum class FreqArg {
+    Ok,        // 1 à 9 chiffres décimaux
+    Empty,     // aucune valeur (argument sans « = », ou « = » seul)
+    Bad,       // caractère non numérique
+    TooLong    // plus de 9 chiffres
+};
+
+// Longueur du mot « glkfbpwm ».
+constexpr size_t kFreqArgLen = 8;
+
+// Le pointeur p est-il le début du mot « glkfbpwm » ? La comparaison s'arrête au premier
+// caractère nul de la chaîne : aucune lecture au-delà du terminateur.
+bool isFreqArgWord(const char *p) {
+    static const char kWord[] = "glkfbpwm";
+    for (size_t i = 0; i < kFreqArgLen; i++) {
+        if (p[i] != kWord[i]) return false;
     }
-
-    // Nombre binaire (int32) écrit par le noyau : les 4 premiers octets du tampon (little-endian).
-    const uint32_t raw = static_cast<uint32_t>(static_cast<unsigned char>(buf[0])) |
-                         (static_cast<uint32_t>(static_cast<unsigned char>(buf[1])) << 8) |
-                         (static_cast<uint32_t>(static_cast<unsigned char>(buf[2])) << 16) |
-                         (static_cast<uint32_t>(static_cast<unsigned char>(buf[3])) << 24);
-    if (raw > 0x7FFFFFFFu) return false;        // négatif = invalide
-    out = raw;
     return true;
+}
+
+// Cherche l'argument « glkfbpwm= » dans la ligne de commande du noyau (mots séparés par des
+// espaces). Renvoie true si le mot « glkfbpwm » a été trouvé (début de la ligne ou précédé d'un
+// espace) ; « out » pointe alors sur le début de la valeur — chaîne vide si le mot n'est pas
+// suivi de « = ».
+bool findFreqArg(const char *args, const char *&out) {
+    out = nullptr;
+    if (!args) return false;
+
+    for (const char *p = args; *p; ) {
+        if ((p == args || p[-1] == ' ') && isFreqArgWord(p)) {
+            const char *q = p + kFreqArgLen;
+            out = (*q == '=') ? q + 1 : q;   // sans « = », la valeur est vide
+            return true;
+        }
+        while (*p && *p != ' ') p++;        // mot suivant
+        while (*p == ' ') p++;
+    }
+    return false;
+}
+
+// Analyse de la valeur brute : 1 à 9 chiffres décimaux, rien d'autre. Le cumul se fait en 64 bits
+// (9 chiffres au plus : aucun débordement possible). Renvoie le résultat de l'analyse et écrit la
+// valeur dans « out » (si l'analyse est Ok).
+FreqArg parseFreqValue(const char *v, uint64_t &out) {
+    out = 0;
+    if (!v) return FreqArg::Empty;
+
+    uint64_t val = 0;
+    size_t digits = 0;
+    for (const char *p = v; *p && *p != ' '; p++) {
+        if (*p < '0' || *p > '9') return FreqArg::Bad;
+        if (++digits > 9) return FreqArg::TooLong;
+        val = val * 10 + static_cast<uint64_t>(*p - '0');
+    }
+    if (digits == 0) return FreqArg::Empty;
+
+    out = val;
+    return FreqArg::Ok;
 }
 
 } // namespace
@@ -227,21 +266,42 @@ void glkBacklightInit() {
     done = true;
 
     backlightFreq = kFreqDefault;
-    char buf[24] {};
-    if (PE_parse_boot_argn("glkfbpwm", buf, static_cast<int>(sizeof(buf)))) {
-        uint32_t v {0};
-        if (parseFreqArg(buf, sizeof(buf), v)) {
-            if (v >= kFreqMin && v <= kFreqMax) {
-                backlightFreq = v;
-            } else {
-                SYSLOG("glkfb", "backlight : glkfbpwm=%u hors limites (%u..%u) -> %u",
-                       static_cast<unsigned>(v), static_cast<unsigned>(kFreqMin),
-                       static_cast<unsigned>(kFreqMax), static_cast<unsigned>(kFreqDefault));
+
+    // Boot-arg glkfbpwm : lecture dans le texte brut des boot-args (PE_boot_args).
+    // Si PE_boot_args() renvoie nullptr, la période par défaut est conservée (sans erreur).
+    char *args = PE_boot_args();
+    if (args) {
+        const char *value = nullptr;
+        if (findFreqArg(args, value)) {
+            uint64_t v = 0;
+            switch (parseFreqValue(value, v)) {
+                case FreqArg::Ok:
+                    if (v >= kFreqMin && v <= kFreqMax) {
+                        backlightFreq = static_cast<uint32_t>(v);
+                    } else {
+                        SYSLOG("glkfb", "backlight : glkfbpwm=%u hors limites (%u..%u) -> %u",
+                               static_cast<unsigned>(v), static_cast<unsigned>(kFreqMin),
+                               static_cast<unsigned>(kFreqMax), static_cast<unsigned>(kFreqDefault));
+                    }
+                    break;
+                case FreqArg::Empty:
+                    SYSLOG("glkfb", "backlight : glkfbpwm sans valeur -> %u",
+                           static_cast<unsigned>(kFreqDefault));
+                    break;
+                case FreqArg::TooLong:
+                    SYSLOG("glkfb", "backlight : glkfbpwm trop long (9 chiffres maximum) -> %u",
+                           static_cast<unsigned>(kFreqDefault));
+                    break;
+                case FreqArg::Bad:
+                default:
+                    SYSLOG("glkfb", "backlight : glkfbpwm non numerique -> %u",
+                           static_cast<unsigned>(kFreqDefault));
+                    break;
             }
-        } else {
-            SYSLOG("glkfb", "backlight : glkfbpwm illisible -> %u", static_cast<unsigned>(kFreqDefault));
         }
+        // Argument absent : rien à signaler, la période par défaut s'applique.
     }
+
     backlightOn = !checkKernelArgument("-glkfbnopwm");
     backlightDiag = checkKernelArgument("-glkfbdiag") && !checkKernelArgument("-glkfbnodiag");
     SYSLOG("glkfb", "backlight : correction PWM %s, FREQ1 %u",
