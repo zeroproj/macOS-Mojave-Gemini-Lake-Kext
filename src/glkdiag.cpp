@@ -35,6 +35,11 @@
 //   - 001 (R1) : sysctl debug.glkfb.dump sous le noeud debug.glkfb ; occupation par OSCompareAndSwap ;
 //     lecture distinguée par req->newptr ; despejo manuel et étapes automatiques sérialisés par un IOLock ;
 //     PLANE_OFFSET_1_A appliqué à l'échantillon ; géométrie X-tiled corrigée (tuiles de 4 Ko sur 8 lignes)
+//   - 001 (R2) : IOLock de sérialisation alloué une seule fois ; s'il est impossible à allouer, le despejo
+//     manuel (sysctl) et les sections PSR/GAMA/AMOSTRA des étapes automatiques ne sont pas activés ;
+//     ensureMmio() prend le verrou lui-même (ensureMmioLocked() pour tick/dumpTick qui l'ont déjà pris) ;
+//     échantillon : colonne hors pitch (px * 4 >= pitch) et ligne hors des lignes de la géométrie
+//     (py = oy + y) = pixel illisible
 // Boot-args : -glkfbnodiag (aucun diag), -glkfbnoshot (pas de capture), -glkfblinear, -glkfbdbuf (expériences).
 
 #include <Headers/kern_api.hpp>
@@ -221,6 +226,12 @@ bool preemptCmd {false};      // -glkfbpreemptcmd (1.7.2)
 unsigned dbufCount {0};
 // 2.2 : diagnostics opt-in (-glkfbdiag). Sans lui, les routes correctives restent posées mais rien n'est tracé ni écrit.
 bool diagOn {false};
+// 001 (R2) : verrou de sérialisation du diagnostic, déclaré ici parce que ensureMmio() s'en sert.
+// Le même IOLock sérialise le despejo manuel (dumpTick) et les étapes automatiques (tick).
+IOLock *dumpLock {nullptr};
+// 001 (R2) : vrai seulement si le verrou a pu être alloué. Sinon, aucune des nouvelles fonctions n'est
+// activée : ni despejo manuel (ni sysctl), ni sections PSR/GAMA/AMOSTRA des étapes automatiques.
+bool dumpFeaturesOk {false};
 // Trace horodatée, remplie par les wrappers (contexte thread) et le diag.
 char *traceBuf {nullptr};
 const size_t traceCap = 256 * 1024;
@@ -250,7 +261,9 @@ IOPCIDevice *findIgpu() {
     return found;
 }
 
-bool ensureMmio() {
+// 001 (R2) : le travail de ensureMmio, sans verrou. Deux entrées : ensureMmio (qui prend le verrou de
+// sérialisation lui-même) et ensureMmioLocked (pour les appelants qui l'ont déjà pris : tick, dumpTick).
+bool ensureMmioLocked() {
     if (regs) return true;
     if (!igpu) igpu = findIgpu();
     if (!igpu) { SYSLOG("glkdiag", "IGPU introuvable"); return false; }
@@ -260,6 +273,17 @@ bool ensureMmio() {
     mmioLen = static_cast<size_t>(mmio->getLength());
     SYSLOG("glkdiag", "BAR0 mappe : %lu octets", mmioLen);
     return true;
+}
+
+// 001 (R2) : ensureMmio est idempotent sous le verrou de sérialisation : il le prend lui-même, une seule
+// fois (les appelants qui ont déjà le verrou — tick, dumpTick — utilisent ensureMmioLocked, sinon
+// double prise sur le même IOLock). Sans verrou (allocation impossible), le travail se fait quand même.
+bool ensureMmio() {
+    if (!dumpLock) return ensureMmioLocked();
+    IOLockLock(dumpLock);
+    bool ok = ensureMmioLocked();
+    IOLockUnlock(dumpLock);
+    return ok;
 }
 
 unsigned msSinceStart() {
@@ -627,6 +651,14 @@ void doSample(Text &o) {
             if (y >= g.height) y = g.height - 1;
             // PLANE_OFFSET_1_A est appliqué aux coordonnées avant le calcul du décalage dans la surface.
             uint64_t px = x + ox, py = y + oy;
+            unsigned i = r * 8 + c;
+            // 001 (R2) : bornes de la surface, offset du plan compris. La colonne doit tenir dans le pitch
+            // (px * 4 < pitch : sinon le pixel lu n'est pas dans la ligne affichée) et la ligne (py = oy + y)
+            // doit rester dans les lignes de la géométrie (py < lignes). Sinon : pixel illisible, rien n'est lu.
+            if (px * 4 >= g.pitch || py >= g.rows) {
+                illegible++;
+                continue;
+            }
             // Calcul en 64 bits : le décalage peut déborder l'espace d'adressage 32 bits.
             uint64_t off;
             if (g.tiling == 0) {
@@ -635,7 +667,6 @@ void doSample(Text &o) {
                 // X-tiled : tuiles de 4 Ko (512 octets x 8 lignes) ; une bande de 8 lignes fait 8 x pitch.
                 off = (py / 8) * g.pitch * 8 + (px / 128) * 4096 + (py % 8) * 512 + (px % 128) * 4;
             }
-            unsigned i = r * 8 + c;
             // Décalage hors surface (pitch x lignes) ou débordement d'adresse : pixel illisible.
             if (off >= g.bytes || surf + off > 0xFFFFFFFFULL) {
                 illegible++;
@@ -702,7 +733,7 @@ void doSample(Text &o) {
         o.add("\n");
     }
     unsigned lus = 64 - illegible;
-    o.add("-- %u pixels lus, %u illisibles (PTE absente, adresse hors mémoire, décalage hors surface ou débordement), %u noirs (0x000000, byte haut ignoré)\n",
+    o.add("-- %u pixels lus, %u illisibles (PTE absente, adresse hors mémoire, colonne hors pitch, ligne hors des lignes de la géométrie ou débordement), %u noirs (0x000000, byte haut ignoré)\n",
           lus, illegible, black);
     if (lus)
         o.add("-- moyenne R=%u G=%u B=%u\n", static_cast<unsigned>(sumR / lus), static_cast<unsigned>(sumG / lus),
@@ -723,15 +754,23 @@ volatile unsigned dumpSeq {0};    // numéro du despejo demandé (nom du fichier
 
 // 001 : le même IOLock sérialise le despejo manuel et les étapes automatiques (tick) : sans lui, les deux
 // despejos pourraient se croiser (registres lus à mi-parcours, fichiers écrits en même temps).
-IOLock *dumpLock {nullptr};
+// (le verrou lui-même est déclaré plus haut, avec l'état : ensureMmio() s'en sert)
 
 void dumpTick(thread_call_param_t, thread_call_param_t) {
     unsigned n = dumpSeq;
     SYSLOG("glkdiag", "despejo manuel %u : début", n);
+    // 001 (R2) : sans le verrou de sérialisation, le despejo manuel n'a pas lieu (dans ce cas la sysctl
+    // n'est même pas enregistrée : c'est une garde, pas un chemin normal).
+    if (!dumpLock) {
+        SYSLOG("glkdiag", "despejo manuel %u : pas de verrou de sérialisation, despejo annulé", n);
+        OSCompareAndSwap(1, 0, &dumpBusy);
+        return;
+    }
     // Même verrou que tick() : le despejo manuel ne croise pas une étape automatique.
-    if (dumpLock) IOLockLock(dumpLock);
+    IOLockLock(dumpLock);
     bool written = false;
-    if (ensureMmio()) {
+    // ensureMmioLocked : le verrou est déjà pris (pas de double prise).
+    if (ensureMmioLocked()) {
         Text o;
         if (o.init(512 * 1024)) {
             o.add("glkdiag GLKFBPatch despejo manuel %u (%u ms après le chargement du FB KBL)\n", n, msSinceStart());
@@ -750,7 +789,7 @@ void dumpTick(thread_call_param_t, thread_call_param_t) {
     } else {
         SYSLOG("glkdiag", "despejo manuel %u : BAR0 indisponible", n);
     }
-    if (dumpLock) IOLockUnlock(dumpLock);
+    IOLockUnlock(dumpLock);
     // Le compteur ne bouge que si le fichier a été écrit : on ne compte que des despejos exploitables.
     if (written) OSAddAtomic(1, &dumpCount);
     // Libération de l'occupation dans tous les cas (despejo réussi ou non).
@@ -1154,13 +1193,19 @@ void tick(thread_call_param_t, thread_call_param_t) {
     if (dumpLock) IOLockLock(dumpLock);
     auto &s = steps[stepIdx];
     unsigned t = s.t;
-    if (ensureMmio()) {
+    // ensureMmioLocked : le verrou est déjà pris (pas de double prise).
+    if (ensureMmioLocked()) {
         Text o;
         if (o.init(512 * 1024)) {
             o.add("glkdiag GLKFBPatch t=%us apres chargement du FB KBL\n", t);
             doPci(o);
             if (s.what & DLight) doLight(o, t);
-            if (s.what & DFull) { doFull(o); doGtt(o); doFences(o); doPsr(o); doGamma(o); doSample(o); }
+            if (s.what & DFull) {
+                doFull(o); doGtt(o); doFences(o);
+                // 001 (R2) : les sections nouvelles (PSR, GAMA, AMOSTRA) ne sont écrites que si le verrou de
+                // sérialisation a pu être alloué ; sinon elles ne sont pas activées du tout.
+                if (dumpFeaturesOk) { doPsr(o); doGamma(o); doSample(o); }
+            }
             if (s.what & DBlocks) doBlocks(o);
             writeFile("regs.txt", t, o.buf, o.len);
             o.free();
@@ -1230,11 +1275,16 @@ void glkDiagStart() {
         snprintf(bootStamp, sizeof(bootStamp), "%lu", static_cast<unsigned long>(sec));
     }
     // IOLock unique (alloué une fois) : sérialise le despejo manuel et les étapes automatiques.
+    // 001 (R2) : si l'allocation échoue, aucune des nouvelles fonctions n'est activée (ni despejo manuel,
+    // ni sysctl, ni sections PSR/GAMA/AMOSTRA des étapes automatiques) : le reste du diagnostic continue.
     if (!dumpLock) {
         dumpLock = IOLockAlloc();
-        if (!dumpLock) SYSLOG("glkdiag", "IOLock du diagnostic : allocation impossible");
+        if (!dumpLock)
+            SYSLOG("glkdiag", "IOLock du diagnostic : allocation impossible -> despejo manuel (sysctl debug.glkfb.dump) "
+                              "et sections PSR/GAMA/AMOSTRA des étapes automatiques désactivés");
     }
-    dumpSysctlInstall();   // 001 : sysctl debug.glkfb.dump (écriture : root seulement)
+    dumpFeaturesOk = (dumpLock != nullptr);
+    if (dumpFeaturesOk) dumpSysctlInstall();   // 001 : sysctl debug.glkfb.dump (écriture : root seulement)
     traceBuf = static_cast<char *>(IOMalloc(traceCap));
     call = thread_call_allocate(tick, nullptr);
     if (!call) { SYSLOG("glkdiag", "thread_call_allocate echoue"); return; }
