@@ -27,6 +27,18 @@
 | `-glkfbnobmi2` | No BMI2 emulation (WindowServer crashes). |
 | `-glkfbnonative` | No BMI2 native rewrites (emulation only). |
 | `-glkfbnoavxalert` | AVX detector logs only, no alert. |
+| `-glkfbnopwm` | No backlight correction: the Kaby Lake backlight registers are left as they are (patch H off). |
+
+## Backlight
+
+| Boot-arg | Effect |
+|---|---|
+| (none) | Backlight correction on: the Kaby Lake write to `0xC8254` is translated into the Gemini Lake `FREQ1` / `DUTY1` registers (period 96000 counts, i.e. 200 Hz). |
+| `glkfbpwm=<counts>` | Backlight PWM period, in counts of the 19.2 MHz clock. Only 4800 to 1920000 (4 kHz to 10 Hz) is accepted; anything else is logged and 96000 is used. |
+
+Do **not** use `glkfbpwm` (nor `-glkfbnopwm`) together with WhateverGreen's `-igfxblr` / `max-backlight-freq`:
+WhateverGreen then programs the backlight registers itself, and the two would fight over
+`BXT_BLC_PWM_FREQ1` / `BXT_BLC_PWM_DUTY1`.
 
 ## Preemption
 

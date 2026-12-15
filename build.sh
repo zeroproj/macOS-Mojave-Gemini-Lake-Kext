@@ -12,7 +12,7 @@ CF=(-arch x86_64 -target x86_64-apple-macos10.14 -mkernel -nostdinc -fno-builtin
     -DPRODUCT_NAME=GLKFBPatch -DMODULE_VERSION="$VER"
     -I "$SDK/Headers" -I "$LILU" -I src)
 CXF=(-std=c++17 -fno-rtti -fno-exceptions -fapple-kext -Wno-inconsistent-missing-override)
-for f in GLKFBPatch glkdiag bmi2hook; do clang++ "${CF[@]}" "${CXF[@]}" -c "src/$f.cpp" -o "$OBJ/$f.o"; done
+for f in GLKFBPatch glkdiag bmi2hook backlight; do clang++ "${CF[@]}" "${CXF[@]}" -c "src/$f.cpp" -o "$OBJ/$f.o"; done
 clang++ "${CF[@]}" "${CXF[@]}" -c "$LILU/Library/plugin_start.cpp" -o "$OBJ/plugin_start.o"
 clang "${CF[@]}" -c src/kmod_info.c -o "$OBJ/kmod_info.o"
 clang++ -arch x86_64 -target x86_64-apple-macos10.14 -nostdlib -Xlinker -kext -Xlinker -no_uuid \

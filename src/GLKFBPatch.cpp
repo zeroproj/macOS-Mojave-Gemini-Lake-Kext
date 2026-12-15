@@ -20,13 +20,15 @@
 // 1.5.2 : neutralise les statistiques KBL qui divisent par zéro sur GLK quand WindowServer les lit.
 // 1.4 : trace des fonctions d'alimentation du FB (glkDiagRoute).
 // 1.2 : diagnostic matériel différé (glkdiag.cpp), fichiers /var/log/glkfb-*.
-// fb4 : bloque aussi l'accélérateur KBL (boot-arg -glkfbaccel pour le laisser).
+// 002 : correction du PWM de la lumière de fond (backlight.cpp) : l'écriture KBL du FB (0xC8254)
+//       est traduite en écriture Gemini Lake (FREQ1/DUTY1), et le niveau lu est recalculé.
 #include <Headers/plugin_start.hpp>
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_user.hpp>
 #include "patches.hpp"
 #include "glkdiag.hpp"
 #include "bmi2hook.hpp"
+#include "backlight.hpp"
 
 static const char *kblPath[] {
     "/System/Library/Extensions/AppleIntelKBLGraphicsFramebuffer.kext/Contents/MacOS/AppleIntelKBLGraphicsFramebuffer"
@@ -132,6 +134,8 @@ static void onKextLoad(void *, KernelPatcher &patcher, size_t index, mach_vm_add
     SYSLOG("glkfb", "%u/%lu patches appliques", ok, arrsize(glkPatches));
     glkDiagStart();
     glkDiagRoute(patcher, index, address, size);
+    // 002 : correction du PWM de la lumière de fond (routes WriteRegister32 et hwGetCRTC).
+    glkBacklightRoute(patcher, index, address, size);
 }
 
 // 2.0 : -glkfbigc. Le pilote Metal KBL décrit la cible à son compilateur de shaders (IGC, libigc.dylib) avec une
@@ -208,6 +212,8 @@ static size_t appendPatches(UserPatcher::BinaryModPatch *dst, size_t at, const U
 static void pluginStart() {
     allowAccel = checkKernelArgument("-glkfbaccel");
     SYSLOG("glkfb", "start (accel KBL %s)", allowAccel ? "autorise" : "bloque");
+    // 002 : boot-args du PWM de la lumière de fond (glkfbpwm, -glkfbnopwm).
+    glkBacklightInit();
     // Jamais la variante Force d'onProcLoad (elle panique en cas d'échec) : on note le code et on continue sans le patch.
     bool igc = allowAccel && checkKernelArgument("-glkfbigc");
     bool gl = igc && checkKernelArgument("-glkfbgl");
